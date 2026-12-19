@@ -124,8 +124,8 @@ async function checkProxy(proxy) {
   });
 }
 
-// Active Playwright runners: automationId -> { browser, timers, stopped }
-const runners = new Map();
+  // Active Playwright runners: automationId -> { browser, timers, cycleTimer, stopped }
+  const runners = new Map();
 
 function getRamInfo() {
   const total = os.totalmem();
@@ -144,6 +144,7 @@ async function stopRunner(id, nextStatus = 'stopped') {
   if (runner) {
     runner.stopped = true;
     runner.timers.forEach((t) => clearInterval(t));
+    if (runner.cycleTimer) clearTimeout(runner.cycleTimer);
     try {
       await runner.browser.close();
     } catch {}
@@ -152,13 +153,20 @@ async function stopRunner(id, nextStatus = 'stopped') {
   if (auto) {
     auto.status = nextStatus;
     auto.activeTabs = 0;
+    auto.nextCycleAt = null;
     auto.updatedAt = new Date().toISOString();
     persistState();
   }
 }
 
-async function startRunner(auto) {
+async function startRunner(auto, isCycle = false) {
   await stopRunner(auto.id, 'idle');
+
+  if (isCycle) {
+    auto.cycleCount = (auto.cycleCount || 0) + 1;
+  } else {
+    auto.cycleCount = auto.cycleCount || 0;
+  }
 
   const urls = Array.isArray(auto.urls) ? auto.urls.filter(Boolean) : [];
   if (!urls.length) {
@@ -194,7 +202,7 @@ async function startRunner(auto) {
 
   try {
     const browser = await chromium.launch(launchOpts);
-    const runner = { browser, timers: [], stopped: false };
+    const runner = { browser, timers: [], cycleTimer: null, stopped: false };
     runners.set(auto.id, runner);
 
     auto.status = 'running';
@@ -259,7 +267,27 @@ async function startRunner(auto) {
       runner.timers.push(sTimer, rTimer);
     }
 
-    addLog(auto.id, null, 'success', `Started "${auto.name}" with ${openCount} tab(s)`);
+    const cycleMinutes = Number(auto.autoCycleEnabled ? auto.cycleIntervalMin : 0);
+    if (cycleMinutes > 0) {
+      const cycleMs = Math.max(1, cycleMinutes) * 60 * 1000;
+      auto.nextCycleAt = new Date(Date.now() + cycleMs).toISOString();
+      runner.cycleTimer = setTimeout(async () => {
+        if (runner.stopped) return;
+        addLog(auto.id, null, 'info', `Auto-cycle: closing ${openCount} tab(s) and opening ${tabCount} fresh tab(s)`);
+        await startRunner(auto, true);
+      }, cycleMs);
+    } else {
+      auto.nextCycleAt = null;
+    }
+
+    addLog(
+      auto.id,
+      null,
+      'success',
+      isCycle
+        ? `Cycle #${auto.cycleCount}: restarted with ${openCount} fresh tab(s)`
+        : `Started "${auto.name}" with ${openCount} tab(s)`
+    );
     persistState();
   } catch (err) {
     auto.status = 'error';
@@ -335,6 +363,10 @@ app.post('/api/automations', (req, res) => {
     customJs: req.body.customJs || '',
     customJsAutoReload: Boolean(req.body.customJsAutoReload),
     autoPauseOnLowRam: req.body.autoPauseOnLowRam !== false,
+    autoCycleEnabled: Boolean(req.body.autoCycleEnabled),
+    cycleIntervalMin: Number(req.body.cycleIntervalMin || 0),
+    cycleCount: 0,
+    nextCycleAt: null,
     status: 'idle',
     activeTabs: 0,
     totalRefreshes: 0,
